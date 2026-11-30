@@ -24,11 +24,9 @@
 set -euo pipefail
 
 REPO="${REPO:-AAU-AASPIRE/forte-runtime}"
-DEPLOY_REPO="${DEPLOY_REPO:-AAU-AASPIRE/deploy}"      # the container files (pi/)
 REF="${REF:-main}"
 FORTE_DIR="${FORTE_DIR:-$HOME/forte}"
 RAW="https://raw.githubusercontent.com/$REPO/$REF"
-DEPLOY_RAW="https://raw.githubusercontent.com/$DEPLOY_REPO/$REF"
 FORTE_URL="${FORTE_URL:-$RAW/bin/forte-aarch64}"
 PWM="${PWM:-1}"
 
@@ -144,13 +142,11 @@ mkdir -p "$FORTE_DIR/boot" "$FORTE_DIR/manifest"     # before compose, which mak
 printf 'GPIOCHIP=%s\n' "$gpiochip" > "$FORTE_DIR/.env"
 
 for file in Dockerfile compose.yaml .dockerignore; do
-    if [ -n "$here" ] && [ -f "$here/../deploy/pi/$file" ]; then
-        cp "$here/../deploy/pi/$file" "$FORTE_DIR/$file"
-    elif [ -n "$here" ] && [ -f "$here/pi/$file" ]; then
+    if [ -n "$here" ] && [ -f "$here/pi/$file" ]; then
         cp "$here/pi/$file" "$FORTE_DIR/$file"
     else
-        need_internet "pi/$file of $DEPLOY_REPO"
-        curl -fsSL "$DEPLOY_RAW/pi/$file" -o "$FORTE_DIR/$file" || fail "cannot download pi/$file from $DEPLOY_RAW"
+        need_internet "pi/$file of $REPO"
+        curl -fsSL "$RAW/pi/$file" -o "$FORTE_DIR/$file" || fail "cannot download pi/$file from $RAW"
     fi
 done
 

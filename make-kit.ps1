@@ -30,18 +30,18 @@ if (!(Get-Content -LiteralPath "$binary.sha256" -Raw).StartsWith($hash)) { throw
 Copy-Item -LiteralPath $binary, "$binary.sha256" -Destination (Join-Path $kit 'bin')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'kit\README.md'), (Join-Path $PSScriptRoot 'kit\install-pi.ps1') -Destination $kit
 # What goes to the Pi, with Unix line ends whatever the checkout has.
-$deploy = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\pi'
+$container = Join-Path $PSScriptRoot 'pi'
 New-Item -ItemType Directory -Force -Path (Join-Path $kit 'pi') | Out-Null
 $unix = @{ (Join-Path $PSScriptRoot 'install.sh') = Join-Path $kit 'install.sh' }
-foreach ($file in 'Dockerfile', 'compose.yaml', '.dockerignore') { $unix[(Join-Path $deploy $file)] = Join-Path $kit "pi\$file" }
+foreach ($file in 'Dockerfile', 'compose.yaml', '.dockerignore') { $unix[(Join-Path $container $file)] = Join-Path $kit "pi\$file" }
 foreach ($from in $unix.Keys) { [IO.File]::WriteAllText($unix[$from], [IO.File]::ReadAllText($from).Replace("`r`n", "`n")) }
 if (!$NoImages) {
-    # The base images of the deploy repository's pi/ (Dockerfile FROM, compose.yaml's manifest service), for arm64.
+    # The base images of pi/ (Dockerfile FROM, compose.yaml's manifest service), for arm64.
     $images = Join-Path $kit 'images'
     New-Item -ItemType Directory -Force -Path $images | Out-Null
     $ErrorActionPreference = 'Continue'
     foreach ($image in 'alpine:3.20', 'busybox:1.36') {
-        if (!(Select-String -Quiet -SimpleMatch $image -Path (Join-Path $kit 'pi\*'))) { throw "$image is no longer in deploy/pi: update make-kit.ps1" }
+        if (!(Select-String -Quiet -SimpleMatch $image -Path (Join-Path $kit 'pi\*'))) { throw "$image is no longer in pi/: update make-kit.ps1" }
         & docker pull -q --platform linux/arm64 $image | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "docker pull $image failed (Docker running? -NoImages leaves the images out)" }
         $platform = & docker image inspect $image --format '{{.Os}}/{{.Architecture}}'

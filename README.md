@@ -6,7 +6,7 @@ Eclipse 4diac FORTE with ModLib built in, per platform (Raspberry Pi, PC): the b
 | What | Where |
 | --- | --- |
 | The Raspberry Pi's FORTE (aarch64, stripped) and its checksum | `bin/forte-aarch64`, `bin/forte-aarch64.sha256` |
-| Make a Pi an IEC 61499 PLC: Docker, FORTE in a container that starts with the machine, the GPIO lines and PWM channels | `install.sh` (the container's files are `pi/` in [deploy](https://github.com/AAU-AASPIRE/deploy)) |
+| Make a Pi an IEC 61499 PLC: Docker, FORTE in a container that starts with the machine, the GPIO lines and PWM channels | `install.sh`, and the container it installs (`pi/`: Dockerfile, compose.yaml) |
 | Build FORTE with ModLib and every module's types, for this PC or the Pi (4diac FBE) | `build-modules.ps1`, `build-runtime.ps1`, `build-pi.ps1`, `fbe/` |
 | Our changes to FORTE 3.3 (IO handles, sysfs PWM, GPIO inputs, LDS registration only when asked, ...) | `forte-patches/` |
 | Check and export a 4diac project; a boot file from it; deploy it to a Pi | `validate.ps1`, `check-project.ps1`, `make-bootfile.ps1`, `deploy-pi.ps1`, `update-pi.ps1` |
