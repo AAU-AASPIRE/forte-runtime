@@ -1,7 +1,8 @@
 param(
     # 4diac IDE 3.3 (this install was updated in place from 3.2.1); its export must match the
-    # FORTE release in build-runtime.ps1 (-ForteTag). Elsewhere: set FORDIAC_IDE to 4diac-idec.exe.
-    [string]$Ide = $(if ($env:FORDIAC_IDE) { $env:FORDIAC_IDE } else { 'C:\Users\marti\Downloads\4diac-ide_3.2.1-win32.win32.x86_64\4diac-ide\4diac-idec.exe' }),
+    # FORTE release in build-runtime.ps1 (-ForteTag). Elsewhere: set FORDIAC_IDE to 4diac-idec.exe
+    # (on Linux, PowerShell 7: ~/4diac/4diac-ide, the linux.gtk.x86_64 archive unpacked).
+    [string]$Ide = $(if ($env:FORDIAC_IDE) { $env:FORDIAC_IDE } elseif ($IsLinux) { Join-Path $HOME '4diac/4diac-ide/4diac-ide' } else { 'C:\Users\marti\Downloads\4diac-ide_3.2.1-win32.win32.x86_64\4diac-ide\4diac-idec.exe' }),
     # 4diac project folder (its name is also the .sys name) and the export folder the FBE config
     # builds (FBE_EXTERNAL_MODULES_DIR).
     [Parameter(Mandatory)] [string]$ProjectDir,
@@ -35,7 +36,7 @@ $ErrorActionPreference = 'Continue'
 & $Ide -nosplash --launcher.suppressErrors -application org.eclipse.ant.core.antRunner `
     -data $workspace -buildfile (Join-Path $PSScriptRoot 'validate.xml') `
     "-Dproject.path=$projectDir" "-Dproject.name=$Project" "-Dexport.path=$export" `
-    -vmargs -Djava.awt.headless=true *> $log
+    -vmargs '-Djava.awt.headless=true' *> $log
 $result = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 Get-Content -LiteralPath $log -Tail 25
@@ -54,7 +55,7 @@ $skip = @($typeList | Where-Object { -not $_.exported } | ForEach-Object { ($_.t
 $skip += @('GEN_SERVER', 'GEN_CLIENT', 'GEN_PUBLISH', 'GEN_SUBSCRIBE')
 if (!$Manifest) {
     # A standard block copied into the project's Type Library: FORTE has a header at the same path.
-    $forte = Join-Path $PSScriptRoot 'fbe\4diac-forte'
+    $forte = Join-Path $PSScriptRoot 'fbe/4diac-forte'
     if (!(Test-Path -LiteralPath $forte)) { throw "No FORTE source in $forte; run build-runtime.ps1 -FetchOnly" }
     # -Include does not filter together with -LiteralPath in Windows PowerShell 5.1.
     $typeHeader = { $_.Name -match '_(fbt|dtp|adp)\.h$' }
@@ -62,10 +63,10 @@ if (!$Manifest) {
     Get-ChildItem -LiteralPath $forte -Recurse -File | Where-Object $typeHeader |
         ForEach-Object { $own[($_.FullName -replace '^.*[\\/]include[\\/]forte[\\/]', '')] = $true }
     # The shims stand for blocks FORTE declares elsewhere (GPIOChip, PWMChip, IX, QX, IW, QW).
-    $compat = Join-Path $PSScriptRoot 'forte-compat\include\forte'
+    $compat = Join-Path $PSScriptRoot 'forte-compat/include/forte'
     Get-ChildItem -LiteralPath $compat -Recurse -File | Where-Object $typeHeader |
         ForEach-Object { $own[$_.FullName.Substring($compat.Length + 1)] = $true }
-    $headers = Join-Path $export 'include\forte'
+    $headers = Join-Path $export 'include/forte'
     foreach ($header in Get-ChildItem -LiteralPath $headers -Recurse -File | Where-Object $typeHeader) {
         if ($own[$header.FullName.Substring($headers.Length + 1)]) {
             $short = $header.BaseName -replace '_(fbt|dtp|adp)$', ''
@@ -93,7 +94,7 @@ if (!$Manifest) {
         $short = $source.BaseName -replace '_(fbt|dtp|adp)$', ''
         if ($skip -contains $short) { continue }
         foreach ($other in $others | Where-Object { Test-Path -LiteralPath $_ }) {
-            $theirs = Join-Path $other ('src\' + $source.FullName.Substring($sources.Length + 1))
+            $theirs = Join-Path $other ('src/' + $source.FullName.Substring($sources.Length + 1))
             if (!(Test-Path -LiteralPath $theirs)) { continue }
             if ((& $typeHash $source.FullName) -ne (& $typeHash $theirs)) {
                 throw "$short in $Project differs from the one in $(Split-Path -Leaf $other) (the kit's): give it a name or package of its own, or build with -Alone (without the lab's modules)"
@@ -112,7 +113,7 @@ foreach ($short in $skip) {
     }
 }
 # Header shims mapping the exporter's IO includes onto FORTE's modular IO (see forte-compat).
-Copy-Item -Recurse -Force -Path (Join-Path $PSScriptRoot 'forte-compat\include\*') -Destination (Join-Path $export 'include')
+Copy-Item -Recurse -Force -Path (Join-Path $PSScriptRoot 'forte-compat/include/*') -Destination (Join-Path $export 'include')
 if (!$Module) {
     $Module = (Select-String -LiteralPath (Join-Path $export 'CMakeLists.txt') -Pattern '^project\(forte-(\S+)').Matches[0].Groups[1].Value
 }

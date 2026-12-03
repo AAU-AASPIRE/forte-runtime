@@ -15,7 +15,7 @@ param(
 # compiles them all. For the Pi the result is packaged into bin/forte-aarch64. See
 # docs/forte-for-the-pi.md (in the kit: README.md).
 $ErrorActionPreference = 'Stop'
-$exports = Join-Path $PSScriptRoot '.cache\modules'
+$exports = Join-Path $PSScriptRoot '.cache/modules'
 New-Item -ItemType Directory -Force -Path $exports | Out-Null
 if ($Alone) { Get-ChildItem -LiteralPath $exports -Directory | Remove-Item -Recurse -Force }
 & (Join-Path $PSScriptRoot 'build-runtime.ps1') -FetchOnly

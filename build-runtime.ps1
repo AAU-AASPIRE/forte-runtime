@@ -1,9 +1,10 @@
 param(
     # 4diac FORTE Build Environment (https://github.com/eclipse-4diac/4diac-fbe); its
     # toolchain builds open62541, libmodbus etc. and links everything statically.
-    [string]$Fbe = 'C:\4diac-fbe',
+    # On Linux (PowerShell 7): ~/4diac/4diac-fbe, a clone of the FBE's tag of the FORTE release.
+    [string]$Fbe = $(if ($env:FORDIAC_FBE) { $env:FORDIAC_FBE } elseif ($IsLinux) { Join-Path $HOME '4diac/4diac-fbe' } else { 'C:\4diac-fbe' }),
     # Config name (fbe/configurations/<name>.txt) or path below it (e.g. pi/modules-pi).
-    [string]$Config = 'modules-win',
+    [string]$Config = $(if ($IsLinux) { 'modules-linux' } else { 'modules-win' }),
     # 4diac FORTE release built against; must match the IDE that exports the types.
     [string]$ForteTag = '3.3.0',
     # Only fetch and patch the FORTE source (build-project.ps1 compares exports against it).
@@ -13,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Windows allows 260 characters per path, and the build's deepest files are 174 below this folder.
 $depth = $PSScriptRoot.TrimEnd('\').Length + 1
-if ($depth -gt 80) {
+if (-not $IsLinux -and $depth -gt 80) {
     throw "This folder's path is too long for the build ($depth characters; Windows allows 260 per file and the build needs about 175 more): $PSScriptRoot. Move the kit to C:\forte-kit and run it from there."
 }
 $root = Join-Path $PSScriptRoot 'fbe'
@@ -50,22 +51,25 @@ Push-Location $root
 try {
     # Out-of-tree FBE build: configurations/ and build/ live in $root. Call the shell script
     # directly; compile.cmd pauses on errors and then exits with 0.
-    if (-not (Test-Path "$Fbe\toolchains\bin\sh.exe")) { & cmd.exe /c "`"$Fbe\toolchains\etc\install.cmd`"" }
+    if ($IsLinux) {
+        if (-not (Test-Path "$Fbe/toolchains/bin/sh")) { & sh "$Fbe/toolchains/etc/install.sh" }
+    } elseif (-not (Test-Path "$Fbe\toolchains\bin\sh.exe")) { & cmd.exe /c "`"$Fbe\toolchains\etc\install.cmd`"" }
     # The FBE hands its configuration's settings to CMake only when a build is configured from
     # scratch, and its own clean misses this out-of-tree build: a changed configuration starts
     # with a fresh CMake cache.
-    $cache = Join-Path $root "build\$(Split-Path -Leaf $Config)\forte\build\CMakeCache.txt"
-    $file = Join-Path $root "configurations\$Config.txt"
+    $cache = Join-Path $root "build/$(Split-Path -Leaf $Config)/forte/build/CMakeCache.txt"
+    $file = Join-Path $root "configurations/$Config.txt"
     if ((Test-Path $cache) -and (Get-Item $file).LastWriteTime -gt (Get-Item $cache).LastWriteTime) {
         Remove-Item $cache
         "Configuration $Config changed: CMake configures afresh"
     }
     # See validate.ps1: native stderr must not abort Windows PowerShell 5.1.
     $ErrorActionPreference = 'Continue'
-    & "$Fbe\toolchains\bin\sh.exe" "$Fbe\scripts\compile.sh" $Config
+    if ($IsLinux) { & sh "$Fbe/scripts/compile.sh" $Config }
+    else { & "$Fbe\toolchains\bin\sh.exe" "$Fbe\scripts\compile.sh" $Config }
     $built = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    if ($built -ne 0) { throw "FBE build failed; see $root\build\<config>\forte.log" }
+    if ($built -ne 0) { throw "FBE build failed; see $root/build/<config>/forte.log" }
 }
 finally { Pop-Location }
 Get-ChildItem -Path (Join-Path $root 'build') -Recurse -Include 'forte.exe', 'forte' -File |

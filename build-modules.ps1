@@ -1,6 +1,7 @@
 param(
-    # FBE configuration: modules-win (this PC) or pi/modules-pi (Raspberry Pi, aarch64).
-    [string]$Config = 'modules-win',
+    # FBE configuration: modules-win (this PC, Windows), modules-linux (this PC, Linux) or
+    # pi/modules-pi (Raspberry Pi, aarch64).
+    [string]$Config = $(if ($IsLinux) { 'modules-linux' } else { 'modules-win' }),
     # Only rebuild FORTE from the existing exports.
     [switch]$SkipValidate
 )
@@ -8,7 +9,7 @@ param(
 # module's export links to it; the FBE builds all folders below .cache/modules
 # (FBE_EXTERNAL_MODULES_DIR in configurations/modules-win.txt and pi/modules-pi.txt).
 $ErrorActionPreference = 'Stop'
-$exports = Join-Path $PSScriptRoot '.cache\modules'
+$exports = Join-Path $PSScriptRoot '.cache/modules'
 if (-not $SkipValidate) {
     & python -m modgen
     if ($LASTEXITCODE -ne 0) { throw 'modgen failed' }
