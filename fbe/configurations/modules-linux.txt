@@ -1,0 +1,26 @@
+// 4diac FORTE for a Linux PC (x86_64) with every generated module (modules/*.yaml), for simulation
+// only: the module's IO goes over Modbus to the simulator (cell/sim), as with modules-win.txt. One
+// static musl binary. Build with PowerShell 7 on Linux:
+//   pwsh ./build-modules.ps1          (-Config modules-linux is the default there)
+include=${FBE_MAIN}/configurations/inc/default.txt
+CMAKE_BUILD_TYPE=RelWithDebInfo
+ARCH=x86_64-linux-musl
+FBE_EXTERNAL_MODULES_DIR=${FBE_ROOT}/../.cache/modules
+// See modules-win.txt: open62541 single-threaded, or a PUBLISH during a method call deadlocks.
+UA_MULTITHREADING:STRING=0
+// See pi/modules-pi.txt: POWERLINK is off in FORTE 3.x and its libpcap needs not be built.
+DEPS=-openpowerlink
+// See pi/modules-pi.txt: musl's 128 KiB thread stacks are too small for open62541; 8 MiB as glibc.
+CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO:STRING=-Wl,-z,stack-size=8388608
+// No hardware: the stand-ins for GPIOChip and PWMChip (forte-patches/0003, on Linux by 0009) in place
+// of the gpiochip and pwmsysfs modules, as on Windows; their INIT answers QO = FALSE.
+IO=-GPIOCHIP
+FORTE_MODULE_PWMSYSFS:BOOL=OFF
+FORTE_MODULE_IOSTUBS:BOOL=ON
+// A local channel delivers one external event per subscriber; the module state reaches every
+// skill and equipment item at once (20+), more than FORTE's default queue of 16 holds.
+FORTE_EventChainExternalEventListSize:STRING=256
+FORTE_CommunicationInterruptQueueSize:STRING=64
+// The OPC UA server announces itself on the network (LDS-ME, mDNS), so the registration service
+// finds the module; open62541 is built with mdnsd for it (dependencies/recipes/open62541@1.5).
+FORTE_COM_OPC_UA_MULTICAST:BOOL=ON

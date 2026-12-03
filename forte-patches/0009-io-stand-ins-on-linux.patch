@@ -1,0 +1,28 @@
+diff --git a/modules/iostubs/CMakeLists.txt b/modules/iostubs/CMakeLists.txt
+--- a/modules/iostubs/CMakeLists.txt
++++ b/modules/iostubs/CMakeLists.txt
+@@ -1,18 +1,18 @@
+ #*******************************************************************************
+ # Stand-ins for the Linux IO configuration blocks GPIOChip and PWMChip where those modules are
+-# not built (not Linux): same types, classes and header names, INIT answers QO = FALSE. So a
+-# block that contains one (an IO point that sets up its own line) is the same type everywhere.
++# not built (Windows, or a Linux PC that only simulates): same types, classes and header names,
++# INIT answers QO = FALSE. So a block that contains one (an IO point that sets up its own line) is
++# the same type everywhere.
+ #
+ # SPDX-License-Identifier: EPL-2.0
+ #*******************************************************************************
+-if (LINUX)
+-    return()
+-endif ()
+-
+ option(FORTE_MODULE_IOSTUBS "Stand-ins for GPIOChip and PWMChip on platforms without them" OFF)
+ if (NOT FORTE_MODULE_IOSTUBS)
+     return()
+ endif ()
++if (FORTE_MODULE_GPIOCHIP OR FORTE_MODULE_PWMSYSFS)
++    message(FATAL_ERROR "FORTE_MODULE_IOSTUBS stands in for GPIOCHIP and PWMSYSFS: build it without them")
++endif ()
+ 
+ add_library(forte-iostubs
+             gpiochip_config_fb.h gpiochip_config_fb.cpp
