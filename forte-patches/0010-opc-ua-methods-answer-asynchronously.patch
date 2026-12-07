@@ -1,8 +1,16 @@
 diff --git a/com/opc_ua/src/opcua_local_handler.cpp b/com/opc_ua/src/opcua_local_handler.cpp
-index 7b370e3..513d69b 100644
+index 7b370e3..f15dadc 100644
 --- a/com/opc_ua/src/opcua_local_handler.cpp
 +++ b/com/opc_ua/src/opcua_local_handler.cpp
-@@ -112,6 +112,10 @@ namespace forte::com_infra::opc_ua {
+@@ -21,6 +21,7 @@
+  *      - Add support for Object Structs
+  *******************************************************************************/
+ 
++#include <algorithm>
+ #include "opcua_defaults.h"
+ #include "opcua_local_handler.h"
+ 
+@@ -112,6 +113,10 @@ namespace forte::com_infra::opc_ua {
      UA_ServerStrings serverStrings;
      generateServerStrings(gOpcuaServerPort.mArgument, serverStrings);
      configureUAServer(serverStrings, config);
@@ -13,7 +21,15 @@ index 7b370e3..513d69b 100644
  
      mUaServer = UA_Server_newWithConfig(&config);
      if (mUaServer) {
-@@ -975,13 +979,18 @@ namespace forte::com_infra::opc_ua {
+@@ -130,6 +135,7 @@ namespace forte::com_infra::opc_ua {
+               UA_UInt16 timeToSleepMs;
+               {
+                 util::CCriticalRegion criticalRegion(mServerAccessMutex);
++                startQueuedMethodCalls(); // a call that waited for its FB's previous answer
+                 timeToSleepMs = UA_Server_run_iterate(mUaServer, false);
+               }
+ 
+@@ -975,13 +981,18 @@ namespace forte::com_infra::opc_ua {
      CLocalMethodCall *localMethodCall = getLocalMethodCall(static_cast<CLocalMethodInfo &>(paActionInfo));
      if (localMethodCall) {
        const CIEC_ANY *const *dataToSend = paActionInfo.getDataToSend();
@@ -38,7 +54,7 @@ index 7b370e3..513d69b 100644
      } else {
        DEVLOG_ERROR("[OPC UA LOCAL]: The method being returned hasn't been called before of FB %s\n",
                     paActionInfo.getLayer().getCommFB()->getInstanceName());
-@@ -1481,13 +1490,25 @@ namespace forte::com_infra::opc_ua {
+@@ -1481,13 +1492,108 @@ namespace forte::com_infra::opc_ua {
    }
  
    COPC_UA_Local_Handler::CLocalMethodCall &
@@ -51,6 +67,89 @@ index 7b370e3..513d69b 100644
      return mMethodCalls.back();
    }
  
++  COPC_UA_Local_Handler::CLocalMethodCall::CLocalMethodCall(CLocalMethodInfo &paActionInfo,
++                                                              UA_Variant *paOutput,
++                                                              size_t paOutputSize,
++                                                              const UA_Variant *paInput,
++                                                              size_t paInputSize) :
++      mActionInfo(&paActionInfo),
++      mOutput(paOutput),
++      mOutputSize(paOutputSize),
++      mInputSize(paInputSize),
++      mStarted(false) {
++    void *copy = nullptr;
++    if (UA_STATUSCODE_GOOD != UA_Array_copy(paInput, paInputSize, &copy, &UA_TYPES[UA_TYPES_VARIANT])) {
++      copy = nullptr;
++      mInputSize = 0;
++    }
++    const size_t size = mInputSize;
++    mInput = std::shared_ptr<UA_Variant>(static_cast<UA_Variant *>(copy), [size](UA_Variant *paArray) {
++      if (paArray) {
++        UA_Array_delete(paArray, size, &UA_TYPES[UA_TYPES_VARIANT]);
++      }
++    });
++  }
++
++  bool COPC_UA_Local_Handler::hasMethodCalls(const CLocalMethodInfo &paActionInfo) {
++    util::CCriticalRegion criticalRegion(mMethodCallsMutex);
++    return std::any_of(mMethodCalls.begin(), mMethodCalls.end(),
++                       [&paActionInfo](const CLocalMethodCall &call) { return call.mActionInfo == &paActionInfo; });
++  }
++
++  void COPC_UA_Local_Handler::queueMethodCall(CLocalMethodInfo &paActionInfo,
++                                              UA_Variant *paOutput,
++                                              size_t paOutputSize,
++                                              const UA_Variant *paInput,
++                                              size_t paInputSize) {
++    util::CCriticalRegion criticalRegion(mMethodCallsMutex);
++    mMethodCalls.emplace_back(paActionInfo, paOutput, paOutputSize, paInput, paInputSize);
++  }
++
++  bool COPC_UA_Local_Handler::startMethodCall(CLocalMethodInfo &paActionInfo,
++                                              const UA_Variant *paInput,
++                                              size_t paInputSize) {
++    COPC_UA_Helper::UA_RecvVariable_handle recvHandle;
++    for (size_t i = 0; i < paInputSize; i++) {
++      recvHandle.mData.push_back(&paInput[i]);
++    }
++    // TODO: add multidimensional mData handling with 'range'.
++    if (e_ProcessDataOk != paActionInfo.getLayer().recvData(static_cast<const void *>(&recvHandle), 0)) {
++      return false;
++    }
++    paActionInfo.getLayer().getCommFB()->interruptCommFB(&paActionInfo.getLayer());
++    return true;
++  }
++
++  void COPC_UA_Local_Handler::startQueuedMethodCalls() {
++    std::vector<CLocalMethodCall> toStart;
++    {
++      util::CCriticalRegion criticalRegion(mMethodCallsMutex);
++      for (auto &call : mMethodCalls) {
++        if (call.mStarted) {
++          continue;
++        }
++        const bool busy = std::any_of(mMethodCalls.begin(), mMethodCalls.end(), [&call](const CLocalMethodCall &other) {
++          return other.mStarted && other.mActionInfo == call.mActionInfo;
++        });
++        const bool earlier = std::any_of(toStart.begin(), toStart.end(), [&call](const CLocalMethodCall &other) {
++          return other.mActionInfo == call.mActionInfo;
++        });
++        if (!busy && !earlier) {
++          call.mStarted = true;
++          toStart.push_back(call);
++        }
++      }
++    }
++    for (auto &call : toStart) {
++      if (startMethodCall(*call.mActionInfo, call.mInput.get(), call.mInputSize)) {
++        startNewEventChain(call.mActionInfo->getLayer().getCommFB());
++      } else {
++        removeMethodCall(call.mOutput);
++        UA_Server_setAsyncCallMethodResult(mUaServer, call.mOutput, UA_STATUSCODE_BADINVALIDARGUMENT);
++      }
++    }
++  }
++
 +  void COPC_UA_Local_Handler::removeMethodCall(const void *paOutput) {
 +    util::CCriticalRegion criticalRegion(mMethodCallsMutex);
 +    std::erase_if(mMethodCalls, [paOutput](const CLocalMethodCall &call) { return call.mOutput == paOutput; });
@@ -67,7 +166,16 @@ index 7b370e3..513d69b 100644
    void COPC_UA_Local_Handler::removeMethodCall(const CLocalMethodCall &toRemove) {
      util::CCriticalRegion criticalRegion(mMethodCallsMutex);
      std::erase(mMethodCalls, toRemove);
-@@ -1542,49 +1563,28 @@ namespace forte::com_infra::opc_ua {
+@@ -1498,7 +1604,7 @@ namespace forte::com_infra::opc_ua {
+     util::CCriticalRegion criticalRegion(mMethodCallsMutex);
+     CLocalMethodCall *retVal = nullptr;
+     for (auto &methodCall : mMethodCalls) {
+-      if (methodCall.mActionInfo == &paActionInfo) {
++      if (methodCall.mActionInfo == &paActionInfo && methodCall.mStarted) {
+         retVal = &methodCall;
+         break;
+       }
+@@ -1542,49 +1648,25 @@ namespace forte::com_infra::opc_ua {
                       localMethodHandle->getReceiveSize(), paInputSize, localMethodHandle->getSendSize(), paOutput);
        } else {
  
@@ -88,15 +196,9 @@ index 7b370e3..513d69b 100644
 -        if (e_ProcessDataOk ==
 -            localMethodHandle->getLayer().recvData(static_cast<const void *>(&recvHandle),
 -                                                   0)) { // TODO: add multidimensional mData handling with 'range'.
-+        if (handler.getLocalMethodCall(*localMethodHandle)) {
-+          // An FB answers one call at a time (one RSP): a second call while the first is open is refused.
-+          retVal = UA_STATUSCODE_BADINVALIDSTATE;
-+        } else if (e_ProcessDataOk ==
-+                   localMethodHandle->getLayer().recvData(static_cast<const void *>(&recvHandle),
-+                                                          0)) { // TODO: add multidimensional mData handling with 'range'.
- 
-           localMethodHandle->getLayer().getCommFB()->interruptCommFB(&localMethodHandle->getLayer());
- 
+-
+-          localMethodHandle->getLayer().getCommFB()->interruptCommFB(&localMethodHandle->getLayer());
+-
 -          // when the method finishes, and RSP is triggered, sendHandle will be filled with the right information
 -          const CLocalMethodCall &localMethodCall =
 -              util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB())
@@ -122,6 +224,12 @@ index 7b370e3..513d69b 100644
 -
 -          util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB())
 -              .removeMethodCall(localMethodCall);
++        if (handler.hasMethodCalls(*localMethodHandle)) {
++          // An FB answers one call at a time (one RSP): a second call waits until the first has been answered, then
++          // its FB answers it as it would have (several units occupying a module at once: the second is refused).
++          handler.queueMethodCall(*localMethodHandle, paOutput, paOutputSize, paInput, paInputSize);
++          retVal = UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
++        } else if (startMethodCall(*localMethodHandle, paInput, paInputSize)) {
 +          // The call completes when the FB triggers RSP (executeCreateMethod), maybe much later: the server goes on
 +          // serving meanwhile. The output memory stays the server's and identifies the call.
 +          handler.addMethodCall(*localMethodHandle, paOutput, paOutputSize);
@@ -131,10 +239,18 @@ index 7b370e3..513d69b 100644
        }
      }
 diff --git a/com/opc_ua/src/opcua_local_handler.h b/com/opc_ua/src/opcua_local_handler.h
-index 4fa6d34..0d9d701 100644
+index 4fa6d34..195f4e0 100644
 --- a/com/opc_ua/src/opcua_local_handler.h
 +++ b/com/opc_ua/src/opcua_local_handler.h
-@@ -727,29 +727,40 @@ namespace forte::com_infra::opc_ua {
+@@ -23,6 +23,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -727,29 +728,51 @@ namespace forte::com_infra::opc_ua {
                                bool paFailed) const;
  
        /**
@@ -158,6 +274,13 @@ index 4fa6d34..0d9d701 100644
 +              mOutputSize(paOutputSize) {
            }
  
++          /** A call that waits for the open call of its FB: its inputs are copied, as the server's are gone. */
++          CLocalMethodCall(CLocalMethodInfo &paActionInfo,
++                           UA_Variant *paOutput,
++                           size_t paOutputSize,
++                           const UA_Variant *paInput,
++                           size_t paInputSize);
++
            // default copy constructor should be enough
  
            bool operator==(CLocalMethodCall const &rhs) const {
@@ -170,6 +293,10 @@ index 4fa6d34..0d9d701 100644
 +          // The server's memory for the call's output: it identifies the async operation until its result is set
 +          UA_Variant *mOutput;
 +          size_t mOutputSize;
++          // A waiting call's inputs (shared by the copies the vector makes), none for the call its FB is answering
++          std::shared_ptr<UA_Variant> mInput;
++          size_t mInputSize = 0;
++          bool mStarted = true;
        };
  
 +      /**
@@ -181,17 +308,41 @@ index 4fa6d34..0d9d701 100644
        /**
         * List of external method calls currently being executed. This is to allow many external calls in parallalel.
         * TODO: It seems that the OPC UA server cannot execute many calls at the same time. For each call,
-@@ -770,8 +781,7 @@ namespace forte::com_infra::opc_ua {
+@@ -770,8 +793,31 @@ namespace forte::com_infra::opc_ua {
         * @param paHandleRecv Information to later store the results of the method call
         * @return The result added method call
         */
 -      CLocalMethodCall &addMethodCall(CLocalMethodInfo &paActionInfo,
 -                                      COPC_UA_Helper::UA_SendVariable_handle &paHandleRecv);
 +      CLocalMethodCall &addMethodCall(CLocalMethodInfo &paActionInfo, UA_Variant *paOutput, size_t paOutputSize);
++
++      /**
++       * Queue a call that came while its FB answers another: it starts once that one has answered (an FB has one RSP)
++       */
++      void queueMethodCall(CLocalMethodInfo &paActionInfo,
++                           UA_Variant *paOutput,
++                           size_t paOutputSize,
++                           const UA_Variant *paInput,
++                           size_t paInputSize);
++
++      /**
++       * Start the oldest waiting call of each FB that answers none (on the server thread, with mServerAccessMutex held)
++       */
++      void startQueuedMethodCalls();
++
++      /**
++       * Whether a call of the FB is being answered or waits
++       */
++      bool hasMethodCalls(const CLocalMethodInfo &paActionInfo);
++
++      /**
++       * Hand a call's inputs to its FB and trigger it
++       */
++      static bool startMethodCall(CLocalMethodInfo &paActionInfo, const UA_Variant *paInput, size_t paInputSize);
  
        /**
         * Removes a method call from the list when the method is finished
-@@ -779,6 +789,11 @@ namespace forte::com_infra::opc_ua {
+@@ -779,6 +825,11 @@ namespace forte::com_infra::opc_ua {
         */
        void removeMethodCall(const CLocalMethodCall &toRemove);
  
