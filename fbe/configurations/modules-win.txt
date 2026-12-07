@@ -3,8 +3,10 @@
 include=${FBE_MAIN}/configurations/inc/default.txt
 CMAKE_BUILD_TYPE=RelWithDebInfo
 FBE_EXTERNAL_MODULES_DIR=${FBE_ROOT}/../.cache/modules
-// open62541 single-threaded: multi-threaded, a PUBLISH during an OPC UA method call deadlocks.
-UA_MULTITHREADING:STRING=0
+// open62541 with its async operations (100): a method call is answered when its FB answers, maybe
+// much later (forte-patches/0010); the server goes on serving meanwhile, so a PUBLISH during the call
+// no longer deadlocks it, as it did when the call blocked the server thread (single-threaded, 0).
+UA_MULTITHREADING:STRING=100
 // A local channel delivers one external event per subscriber; the module state reaches every
 // skill and equipment item at once (20+), more than FORTE's default queue of 16 holds.
 FORTE_EventChainExternalEventListSize:STRING=256

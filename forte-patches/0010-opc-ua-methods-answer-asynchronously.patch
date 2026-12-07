@@ -1,0 +1,205 @@
+diff --git a/com/opc_ua/src/opcua_local_handler.cpp b/com/opc_ua/src/opcua_local_handler.cpp
+index 7b370e3..513d69b 100644
+--- a/com/opc_ua/src/opcua_local_handler.cpp
++++ b/com/opc_ua/src/opcua_local_handler.cpp
+@@ -112,6 +112,10 @@ namespace forte::com_infra::opc_ua {
+     UA_ServerStrings serverStrings;
+     generateServerStrings(gOpcuaServerPort.mArgument, serverStrings);
+     configureUAServer(serverStrings, config);
++    // Methods answer asynchronously: the server goes on serving while an FB has not answered yet.
++    config.context = this;
++    config.asyncOperationTimeout = scmMethodCallTimeoutInMilliseconds;
++    config.asyncOperationCancelCallback = onAsyncMethodCancelled;
+ 
+     mUaServer = UA_Server_newWithConfig(&config);
+     if (mUaServer) {
+@@ -975,13 +979,18 @@ namespace forte::com_infra::opc_ua {
+     CLocalMethodCall *localMethodCall = getLocalMethodCall(static_cast<CLocalMethodInfo &>(paActionInfo));
+     if (localMethodCall) {
+       const CIEC_ANY *const *dataToSend = paActionInfo.getDataToSend();
+-      // copy SD values to output
+-      for (size_t i = 0; i < localMethodCall->mSendHandle->mData.size(); i++) {
+-        COPC_UA_Helper::fillVariant(*localMethodCall->mSendHandle->mData[i], *dataToSend[i]);
++      // copy SD values to the call's output and complete the async operation (called with mServerAccessMutex held)
++      for (size_t i = 0; i < localMethodCall->mOutputSize; i++) {
++        COPC_UA_Helper::fillVariant(localMethodCall->mOutput[i], *dataToSend[i]);
++      }
++      UA_Variant *output = localMethodCall->mOutput;
++      removeMethodCall(*localMethodCall);
++      retVal = UA_Server_setAsyncCallMethodResult(mUaServer, output, UA_STATUSCODE_GOOD);
++      mServerNeedsIteration.inc(); // the server sends the answer on its next iteration: now, not after its sleep
++      if (UA_STATUSCODE_GOOD != retVal) {
++        DEVLOG_ERROR("[OPC UA LOCAL]: Could not answer the method call of FB %s. Error: %s\n",
++                     paActionInfo.getLayer().getCommFB()->getInstanceName(), UA_StatusCode_name(retVal));
+       }
+-
+-      localMethodCall->mActionInfo->getResultReady().inc();
+-      retVal = UA_STATUSCODE_GOOD;
+     } else {
+       DEVLOG_ERROR("[OPC UA LOCAL]: The method being returned hasn't been called before of FB %s\n",
+                    paActionInfo.getLayer().getCommFB()->getInstanceName());
+@@ -1481,13 +1490,25 @@ namespace forte::com_infra::opc_ua {
+   }
+ 
+   COPC_UA_Local_Handler::CLocalMethodCall &
+-  COPC_UA_Local_Handler::addMethodCall(CLocalMethodInfo &paActionInfo,
+-                                       COPC_UA_Helper::UA_SendVariable_handle &paHandleRecv) {
++  COPC_UA_Local_Handler::addMethodCall(CLocalMethodInfo &paActionInfo, UA_Variant *paOutput, size_t paOutputSize) {
+     util::CCriticalRegion criticalRegion(mMethodCallsMutex);
+-    mMethodCalls.emplace_back(paActionInfo, paHandleRecv);
++    mMethodCalls.emplace_back(paActionInfo, paOutput, paOutputSize);
+     return mMethodCalls.back();
+   }
+ 
++  void COPC_UA_Local_Handler::removeMethodCall(const void *paOutput) {
++    util::CCriticalRegion criticalRegion(mMethodCallsMutex);
++    std::erase_if(mMethodCalls, [paOutput](const CLocalMethodCall &call) { return call.mOutput == paOutput; });
++  }
++
++  void COPC_UA_Local_Handler::onAsyncMethodCancelled(UA_Server *paServer, const void *paOutput) {
++    auto *handler = static_cast<COPC_UA_Local_Handler *>(UA_Server_getConfig(paServer)->context);
++    if (handler) {
++      DEVLOG_WARNING("[OPC UA LOCAL]: A method call was cancelled before its FB answered\n");
++      handler->removeMethodCall(paOutput);
++    }
++  }
++
+   void COPC_UA_Local_Handler::removeMethodCall(const CLocalMethodCall &toRemove) {
+     util::CCriticalRegion criticalRegion(mMethodCallsMutex);
+     std::erase(mMethodCalls, toRemove);
+@@ -1542,49 +1563,28 @@ namespace forte::com_infra::opc_ua {
+                      localMethodHandle->getReceiveSize(), paInputSize, localMethodHandle->getSendSize(), paOutput);
+       } else {
+ 
+-        COPC_UA_Helper::UA_SendVariable_handle sendHandle;
++        COPC_UA_Local_Handler &handler =
++            util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB());
+         COPC_UA_Helper::UA_RecvVariable_handle recvHandle;
+ 
+         for (size_t i = 0; i < paInputSize; i++) {
+           recvHandle.mData.push_back(&paInput[i]);
+         }
+ 
+-        for (size_t i = 0; i < paOutputSize; i++) {
+-          sendHandle.mData.push_back(&paOutput[i]);
+-        }
+-
+-        // Handle return of receive mData
+-        if (e_ProcessDataOk ==
+-            localMethodHandle->getLayer().recvData(static_cast<const void *>(&recvHandle),
+-                                                   0)) { // TODO: add multidimensional mData handling with 'range'.
++        if (handler.getLocalMethodCall(*localMethodHandle)) {
++          // An FB answers one call at a time (one RSP): a second call while the first is open is refused.
++          retVal = UA_STATUSCODE_BADINVALIDSTATE;
++        } else if (e_ProcessDataOk ==
++                   localMethodHandle->getLayer().recvData(static_cast<const void *>(&recvHandle),
++                                                          0)) { // TODO: add multidimensional mData handling with 'range'.
+ 
+           localMethodHandle->getLayer().getCommFB()->interruptCommFB(&localMethodHandle->getLayer());
+ 
+-          // when the method finishes, and RSP is triggered, sendHandle will be filled with the right information
+-          const CLocalMethodCall &localMethodCall =
+-              util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB())
+-                  .addMethodCall(*localMethodHandle, sendHandle);
+-
+-          util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB())
+-              .startNewEventChain(localMethodHandle->getLayer().getCommFB());
+-
+-          // This function is called from the opcua server thread, so we release the lock so the method can be finished
+-          // by forte in executeAction there might be a problem here if another resource, which is not executing the
+-          // method response, uses the server and changes it somehow that it breaks something, like deleting the method
+-          // maybe
+-          thisHandler->mServerAccessMutex.unlock();
+-          // wait For semaphore, which will be released by execute Local Method in this handler
+-          if (!localMethodHandle->getResultReady().timedWait(scmMethodCallTimeoutInNanoSeconds)) {
+-            DEVLOG_ERROR("[OPC UA LOCAL]: method call did not get result values within timeout of %u nanoseconds.\n",
+-                         scmMethodCallTimeoutInNanoSeconds);
+-            retVal = UA_STATUSCODE_BADTIMEOUT;
+-          } else {
+-            retVal = sendHandle.mFailed ? UA_STATUSCODE_BADUNEXPECTEDERROR : UA_STATUSCODE_GOOD;
+-          }
+-          thisHandler->mServerAccessMutex.lock();
+-
+-          util::getExtEvHandler<COPC_UA_Local_Handler>(*localMethodHandle->getLayer().getCommFB())
+-              .removeMethodCall(localMethodCall);
++          // The call completes when the FB triggers RSP (executeCreateMethod), maybe much later: the server goes on
++          // serving meanwhile. The output memory stays the server's and identifies the call.
++          handler.addMethodCall(*localMethodHandle, paOutput, paOutputSize);
++          handler.startNewEventChain(localMethodHandle->getLayer().getCommFB());
++          retVal = UA_STATUSCODE_GOODCOMPLETESASYNCHRONOUSLY;
+         }
+       }
+     }
+diff --git a/com/opc_ua/src/opcua_local_handler.h b/com/opc_ua/src/opcua_local_handler.h
+index 4fa6d34..0d9d701 100644
+--- a/com/opc_ua/src/opcua_local_handler.h
++++ b/com/opc_ua/src/opcua_local_handler.h
+@@ -727,29 +727,40 @@ namespace forte::com_infra::opc_ua {
+                               bool paFailed) const;
+ 
+       /**
+-       * Maximum time a local method can take to finish execution without producing an error
++       * Maximum time a local method can take to answer (its FB's RSP) before the server cancels the call. A method is
++       * answered asynchronously (open62541's async operations), so the server serves other requests meanwhile and a
++       * method may answer when what it started has ended.
+        */
+-      static const size_t scmMethodCallTimeoutInNanoSeconds = static_cast<size_t>(4 * 1E9); // 4s
++      static constexpr double scmMethodCallTimeoutInMilliseconds = 15.0 * 60.0 * 1000.0; // 15 min
+ 
+       /**
+        * Encapsulation of the information of an external call to a local server
+        */
+       struct CLocalMethodCall {
+-          CLocalMethodCall(CLocalMethodInfo &paActionInfo, COPC_UA_Helper::UA_SendVariable_handle &paSendHandle) :
++          CLocalMethodCall(CLocalMethodInfo &paActionInfo, UA_Variant *paOutput, size_t paOutputSize) :
+               mActionInfo(&paActionInfo),
+-              mSendHandle(&paSendHandle) {
++              mOutput(paOutput),
++              mOutputSize(paOutputSize) {
+           }
+ 
+           // default copy constructor should be enough
+ 
+           bool operator==(CLocalMethodCall const &rhs) const {
+-            return this == &rhs;
++            return mOutput == rhs.mOutput;
+           }
+ 
+           CLocalMethodInfo *mActionInfo;
+-          COPC_UA_Helper::UA_SendVariable_handle *mSendHandle;
++          // The server's memory for the call's output: it identifies the async operation until its result is set
++          UA_Variant *mOutput;
++          size_t mOutputSize;
+       };
+ 
++      /**
++       * The server cancelled an async method call (its timeout, a closed session, shutdown): its output is no longer
++       * valid, so the call is forgotten and a later RSP of its FB answers nothing.
++       */
++      static void onAsyncMethodCancelled(UA_Server *paServer, const void *paOutput);
++
+       /**
+        * List of external method calls currently being executed. This is to allow many external calls in parallalel.
+        * TODO: It seems that the OPC UA server cannot execute many calls at the same time. For each call,
+@@ -770,8 +781,7 @@ namespace forte::com_infra::opc_ua {
+        * @param paHandleRecv Information to later store the results of the method call
+        * @return The result added method call
+        */
+-      CLocalMethodCall &addMethodCall(CLocalMethodInfo &paActionInfo,
+-                                      COPC_UA_Helper::UA_SendVariable_handle &paHandleRecv);
++      CLocalMethodCall &addMethodCall(CLocalMethodInfo &paActionInfo, UA_Variant *paOutput, size_t paOutputSize);
+ 
+       /**
+        * Removes a method call from the list when the method is finished
+@@ -779,6 +789,11 @@ namespace forte::com_infra::opc_ua {
+        */
+       void removeMethodCall(const CLocalMethodCall &toRemove);
+ 
++      /**
++       * Forgets the method call whose output is paOutput (a cancelled call)
++       */
++      void removeMethodCall(const void *paOutput);
++
+       /**
+        * Look for the oldest method call of an action
+        * @param paActionInfo Action on which the call was triggered
