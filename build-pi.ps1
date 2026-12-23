@@ -10,7 +10,7 @@ param(
 #      pi/modules-pi builds (FBE_EXTERNAL_MODULES_DIR),
 #   3. the FBE cross-compiles FORTE 3.3.0 with the repository's patches for aarch64,
 #   4. package-runtime.ps1 strips it into bin/forte-aarch64 with its checksum.
-# See docs/forte-for-the-pi.md. Nothing is sent to a Pi.
+# See aaspire/docs/reference/forte-for-the-pi.md. Nothing is sent to a Pi.
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo

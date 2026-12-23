@@ -13,7 +13,7 @@ param(
 # FORTE with the block types of any 4diac project, made in the IDE (no modgen, no type manifest):
 # each project is exported into .cache/modules/<project> next to what is there already, and the FBE
 # compiles them all. For the Pi the result is packaged into bin/forte-aarch64. See
-# docs/forte-for-the-pi.md (in the kit: README.md).
+# aaspire/docs/reference/forte-for-the-pi.md (in the kit: README.md).
 $ErrorActionPreference = 'Stop'
 $exports = Join-Path $PSScriptRoot '.cache/modules'
 New-Item -ItemType Directory -Force -Path $exports | Out-Null

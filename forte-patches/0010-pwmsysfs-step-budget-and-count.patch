@@ -1,0 +1,310 @@
+diff --git a/modules/pwmsysfs/pwmsysfs_controller.h b/modules/pwmsysfs/pwmsysfs_controller.h
+--- a/modules/pwmsysfs/pwmsysfs_controller.h
++++ b/modules/pwmsysfs/pwmsysfs_controller.h
+@@ -12,6 +12,10 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
+ #include <string>
+ 
+ #include "forte/io/device/io_controller.h"
+@@ -22,9 +26,21 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+    *
+    * The channel is exported, set to its period and enabled at start. Its handle is a WORD:
+    * 0..65535 is the fraction of the period the output is high (duty_cycle = period * value / 65535),
+-   * written whenever a QW sets it. At the end the duty cycle is set to 0 and the channel disabled.
+-   * Works for the Raspberry Pi's hardware PWM (dtoverlay=pwm-2chan) and any other PWM driver,
++   * written whenever a QW sets it to a new value. At the end the duty cycle is set to 0 and the channel
++   * disabled. Works for the Raspberry Pi's hardware PWM (dtoverlay=pwm-2chan) and any other PWM driver,
+    * e.g. a PCA9685 board through pwm-pca9685.
++   *
++   * For the step input of a stepper motor driver, one pulse per period, the channel also counts its
++   * steps and stops by itself after a given number of them:
++   *  - <VALUE>/budget (a QW): the steps of a run, a run being the output from a duty above 0 until it is
++   *    0 again. When the run has made them, the controller's thread sets the duty cycle to 0 at once,
++   *    N periods after the run began. 0: no limit. A budget written during a run applies to that run.
++   *  - <VALUE>/steps (an IW): the steps made since start, modulo 65536: the finished runs' and the
++   *    running one's so far. A run stopped by its budget made exactly the budget; one stopped by a QW
++   *    made its time over the period, rounded.
++   * A run begins when the duty goes from 0 to above 0 and ends when it goes to 0: a QW writing the same
++   * value again (an output image rewritten every cycle) changes nothing, so a run stopped by its budget
++   * stays stopped until the duty is set to 0 and then above 0 again.
+    */
+   class PWMSysfsController : public forte::io::IODeviceController {
+     public:
+@@ -40,6 +56,20 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+ 
+       using IODeviceController::HandleDescriptor;
+ 
++      //! What a handle of the channel is: its duty cycle, its step budget or its step count.
++      enum class Role { Duty, Budget, Steps };
++
++      struct PWMHandleDescriptor : HandleDescriptor {
++          Role mRole;
++          PWMHandleDescriptor(std::string const &paId, forte::io::IOMapper::Direction paDirection, Role paRole) :
++              HandleDescriptor(paId, paDirection),
++              mRole(paRole) {
++          }
++      };
++
++      //! The steps since start (all of them, not modulo 65536).
++      uint64_t steps();
++
+       void setConfig(struct IODeviceController::Config *paConfig) override {
+         mConfig = *static_cast<Config *>(paConfig);
+       }
+@@ -57,21 +87,38 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+       void runLoop() override;
+ 
+     private:
++      using Clock = std::chrono::steady_clock;
++
+       std::string channelPath() const;
+       bool writeFile(const std::string &paFile, const std::string &paValue) const;
++      bool writeDuty(TForteWord paValue);
++      void setDuty(TForteWord paValue);
++      void setBudget(TForteWord paValue);
++      //! The steps of the running run up to paNow (at most its budget); the lock is held.
++      uint64_t runSteps(Clock::time_point paNow) const;
++      Clock::time_point deadline() const;
+ 
+       int mDutyFd = -1;
+       Config mConfig;
+ 
++      std::mutex mLock;
++      std::condition_variable mWake;
++      TForteWord mDuty = 0;   //!< the duty the program set last
++      TForteWord mBudget = 0; //!< the steps of a run; 0: no limit
++      bool mRunning = false;  //!< a run is on: pulses go out
++      Clock::time_point mRunSince;
++      uint64_t mSteps = 0; //!< the steps of the finished runs
++
+       static const char *const scmFailedToExport;
+       static const char *const scmFailedToConfigure;
+       static const char *const scmFailedToWrite;
+   };
+ 
+-  /*! @brief WORD handle of a PWM channel: the fraction of the period (0..65535). */
++  /*! @brief WORD handle of a PWM channel: its duty cycle (0..65535 of the period), step budget or step count. */
+   class PWMSysfsHandle : public forte::io::IOHandle {
+     public:
+-      PWMSysfsHandle(forte::io::IODeviceController *paController, forte::io::IOMapper::Direction paDirection);
++      PWMSysfsHandle(forte::io::IODeviceController *paController, forte::io::IOMapper::Direction paDirection,
++                     PWMSysfsController::Role paRole);
+ 
+       void set(const CIEC_ANY &paValue) override;
+       void get(CIEC_ANY &paValue) override;
+@@ -80,8 +127,13 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+         return mValue;
+       }
+ 
++      PWMSysfsController::Role role() const {
++        return mRole;
++      }
++
+     private:
+       TForteWord mValue = 0;
++      PWMSysfsController::Role mRole;
+   };
+ 
+ } // namespace forte::eclipse4diac::io::pwmsysfs
+diff --git a/modules/pwmsysfs/pwmsysfs_controller.cpp b/modules/pwmsysfs/pwmsysfs_controller.cpp
+--- a/modules/pwmsysfs/pwmsysfs_controller.cpp
++++ b/modules/pwmsysfs/pwmsysfs_controller.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "pwmsysfs_controller.h"
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cstring>
+ #include <fcntl.h>
+@@ -84,6 +85,8 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+   }
+ 
+   void PWMSysfsController::deInit() {
++    std::lock_guard guard(mLock);
++    mRunning = false;
+     if (mDutyFd >= 0) {
+       close(mDutyFd);
+       mDutyFd = -1;
+@@ -95,33 +98,118 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+   }
+ 
+   void PWMSysfsController::runLoop() {
+-    // Output only: values are written directly when a QW sets the handle.
++    // Values are written when a QW sets a handle; this thread only ends a run that has made its budget.
++    // It sleeps until shortly before the run's last period ends and waits out the rest awake, so the
++    // duty cycle goes to 0 within microseconds of it unless the thread is preempted.
++    std::unique_lock lock(mLock);
+     while (isAlive() && !hasError()) {
+-      sleepThread(100);
++      auto now = Clock::now();
++      if (!mRunning || mBudget == 0) {
++        mWake.wait_for(lock, std::chrono::milliseconds(100));
++        continue;
++      }
++      const auto until = deadline();
++      const auto early = until - std::chrono::microseconds(300);
++      if (now < early) { // a new duty or budget wakes it; isAlive is checked every 100 ms
++        mWake.wait_until(lock, std::min(early, now + std::chrono::milliseconds(100)));
++        continue;
++      }
++      lock.unlock();
++      while (Clock::now() < until) {
++      }
++      lock.lock();
++      if (mRunning && mBudget != 0 && deadline() <= Clock::now()) { // the same run, still on
++        writeDuty(0);
++        mSteps += mBudget;
++        mRunning = false;
++      }
+     }
+   }
+ 
+-  void PWMSysfsController::handleChangeEvent(forte::io::IOHandle *paHandle) {
++  bool PWMSysfsController::writeDuty(TForteWord paValue) {
+     if (mDutyFd < 0) {
+-      return;
++      return false;
+     }
+-    auto value = static_cast<PWMSysfsHandle *>(paHandle)->value();
+-    auto duty = static_cast<unsigned long long>(mConfig.mPeriodNs) * value / 65535ULL;
++    auto duty = static_cast<unsigned long long>(mConfig.mPeriodNs) * paValue / 65535ULL;
+     const std::string text = std::to_string(duty);
+     if (pwrite(mDutyFd, text.c_str(), text.size(), 0) != static_cast<ssize_t>(text.size())) {
+       DEVLOG_ERROR("[PWMSysfsController] Could not write duty cycle %s to PWM chip %u channel %u: %s\n", text.c_str(),
+                    mConfig.mChipNumber, mConfig.mChannel, strerror(errno));
+       mError = scmFailedToWrite;
++      return false;
++    }
++    return true;
++  }
++
++  PWMSysfsController::Clock::time_point PWMSysfsController::deadline() const {
++    return mRunSince + std::chrono::nanoseconds(static_cast<uint64_t>(mBudget) * mConfig.mPeriodNs);
++  }
++
++  uint64_t PWMSysfsController::runSteps(Clock::time_point paNow) const {
++    if (!mRunning) {
++      return 0;
++    }
++    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(paNow - mRunSince).count();
++    uint64_t steps = (static_cast<uint64_t>(ns > 0 ? ns : 0) + mConfig.mPeriodNs / 2) / mConfig.mPeriodNs;
++    return mBudget != 0 && steps > mBudget ? mBudget : steps;
++  }
++
++  uint64_t PWMSysfsController::steps() {
++    std::lock_guard guard(mLock);
++    return mSteps + runSteps(Clock::now());
++  }
++
++  void PWMSysfsController::setDuty(TForteWord paValue) {
++    std::lock_guard guard(mLock);
++    if (paValue == mDuty) { // the same value again: an output image rewritten
++      return;
++    }
++    const TForteWord before = mDuty;
++    mDuty = paValue;
++    if (paValue == 0) { // the run ends (or ended by its budget already)
++      writeDuty(0);
++      if (mRunning) {
++        mSteps += runSteps(Clock::now());
++        mRunning = false;
++      }
++    } else if (before == 0) { // a run begins; its steps are counted from when the pulses are on
++      if (writeDuty(paValue)) {
++        mRunSince = Clock::now();
++        mRunning = true;
++        mWake.notify_all();
++      }
++    } else if (mRunning) { // another duty cycle during a run
++      writeDuty(paValue);
++    } // else the run was stopped by its budget: it stays stopped until the duty is 0 again
++  }
++
++  void PWMSysfsController::setBudget(TForteWord paValue) {
++    std::lock_guard guard(mLock);
++    if (paValue != mBudget) {
++      mBudget = paValue;
++      mWake.notify_all();
++    }
++  }
++
++  void PWMSysfsController::handleChangeEvent(forte::io::IOHandle *paHandle) {
++    auto *handle = static_cast<PWMSysfsHandle *>(paHandle);
++    switch (handle->role()) {
++      case Role::Duty: setDuty(handle->value()); break;
++      case Role::Budget: setBudget(handle->value()); break;
++      case Role::Steps: break;
+     }
+   }
+ 
+   ::forte::io::IOHandle *PWMSysfsController::createIOHandle(HandleDescriptor &paHandleDescriptor) {
+-    return new PWMSysfsHandle(this, paHandleDescriptor.mDirection);
++    // Every descriptor of this controller is a PWMHandleDescriptor (FORTE_PWMChip::onStartup).
++    return new PWMSysfsHandle(this, paHandleDescriptor.mDirection,
++                              static_cast<PWMHandleDescriptor &>(paHandleDescriptor).mRole);
+   }
+ 
+   PWMSysfsHandle::PWMSysfsHandle(forte::io::IODeviceController *paController,
+-                                 forte::io::IOMapper::Direction paDirection) :
+-      IOHandle(paController, paDirection, CIEC_ANY::e_WORD) {
++                                 forte::io::IOMapper::Direction paDirection, PWMSysfsController::Role paRole) :
++      IOHandle(paController, paDirection, CIEC_ANY::e_WORD),
++      mRole(paRole) {
+   }
+ 
+   void PWMSysfsHandle::set(const CIEC_ANY &paValue) {
+@@ -130,6 +218,9 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+   }
+ 
+   void PWMSysfsHandle::get(CIEC_ANY &paValue) {
++    if (mRole == PWMSysfsController::Role::Steps) {
++      mValue = static_cast<TForteWord>(static_cast<PWMSysfsController *>(mController)->steps() & 0xFFFFU);
++    }
+     static_cast<CIEC_WORD &>(paValue) = CIEC_WORD(mValue);
+   }
+ 
+diff --git a/modules/pwmsysfs/pwmsysfs_config_fb.h b/modules/pwmsysfs/pwmsysfs_config_fb.h
+--- a/modules/pwmsysfs/pwmsysfs_config_fb.h
++++ b/modules/pwmsysfs/pwmsysfs_config_fb.h
+@@ -23,7 +23,9 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+ 
+   /*! @brief PWMChip: configures one Linux PWM channel and registers it as the handle VALUE.
+    *
+-   * A QW whose PARAMS is VALUE then sets the duty cycle as a fraction of the period (0..65535).
++   * A QW whose PARAMS is VALUE then sets the duty cycle as a fraction of the period (0..65535); a QW on
++   * VALUE/budget the steps a run makes before the channel stops by itself (0: no limit), an IW on
++   * VALUE/steps reads the steps made (modulo 65536), for a stepper motor's step input.
+    */
+   class FORTE_PWMChip : public forte::io::IOConfigFBController {
+       DECLARE_FIRMWARE_FB(FORTE_PWMChip)
+diff --git a/modules/pwmsysfs/pwmsysfs_config_fb.cpp b/modules/pwmsysfs/pwmsysfs_config_fb.cpp
+--- a/modules/pwmsysfs/pwmsysfs_config_fb.cpp
++++ b/modules/pwmsysfs/pwmsysfs_config_fb.cpp
+@@ -171,10 +171,17 @@ namespace forte::eclipse4diac::io::pwmsysfs {
+   }
+ 
+   void FORTE_PWMChip::onStartup(CEventChainExecutionThread *const paECET) {
+-    // Keep the id alive for the handle registration (see the HandleDescriptor fix in forte-patches).
++    // The duty cycle as VALUE; the step budget and the step count beside it (see PWMSysfsController).
+     std::string id(var_VALUE.getValue());
+-    PWMSysfsController::HandleDescriptor desc(id, forte::io::IOMapper::Out);
+-    initHandle(desc);
++    if (!id.empty()) {
++      using Role = PWMSysfsController::Role;
++      PWMSysfsController::PWMHandleDescriptor duty(id, forte::io::IOMapper::Out, Role::Duty);
++      PWMSysfsController::PWMHandleDescriptor budget(id + "/budget", forte::io::IOMapper::Out, Role::Budget);
++      PWMSysfsController::PWMHandleDescriptor steps(id + "/steps", forte::io::IOMapper::In, Role::Steps);
++      initHandle(duty);
++      initHandle(budget);
++      initHandle(steps);
++    }
+     started(paECET);
+   }
+ 
