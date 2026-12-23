@@ -1,8 +1,8 @@
 param(
     # The FORTE built for the Raspberry Pi (build-modules.ps1 -Config pi/modules-pi).
-    [string]$Forte = (Join-Path $PSScriptRoot 'fbe\build\modules-pi\output\bin\forte'),
+    [string]$Forte = (Join-Path $PSScriptRoot 'fbe/build/modules-pi/output/bin/forte'),
     # 4diac FORTE Build Environment: its cross toolchain strips the binary.
-    [string]$Fbe = 'C:\4diac-fbe'
+    [string]$Fbe = $(if ($env:FORDIAC_FBE) { $env:FORDIAC_FBE } elseif ($IsLinux) { Join-Path $HOME '4diac/4diac-fbe' } else { 'C:\4diac-fbe' })
 )
 # Put the Pi's FORTE into the repository: bin/forte-aarch64 (stripped of its debug
 # information, 14 MB instead of 73) and its checksum. install.sh takes it from there, on a
@@ -10,7 +10,7 @@ param(
 # the two files: a Pi can only run a program whose types its FORTE was built with.
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Forte)) { throw "$Forte not found; build it with build-modules.ps1 -Config pi/modules-pi -SkipValidate" }
-$strip = Join-Path $Fbe 'toolchains\aarch64-linux-musl\bin\aarch64-linux-musl-strip.exe'
+$strip = Join-Path $Fbe "toolchains/aarch64-linux-musl/bin/aarch64-linux-musl-strip$(if (-not $IsLinux) { '.exe' })"
 if (!(Test-Path -LiteralPath $strip)) { throw "$strip not found (the FBE installs the cross compiler with the first Pi build)" }
 $out = Join-Path $PSScriptRoot 'bin'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
