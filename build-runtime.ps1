@@ -62,6 +62,14 @@ try {
     if ((Test-Path $cache) -and (Get-Item $file).LastWriteTime -gt (Get-Item $cache).LastWriteTime) {
         Remove-Item $cache
         "Configuration $Config changed: CMake configures afresh"
+        # cget keeps a dependency it has installed, built with the old settings (UA_MULTITHREADING among
+        # them): open62541 is built again with the new ones.
+        $cget = @("$Fbe/toolchains/bin/cget.exe", "$Fbe/toolchains/bin/cget") | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $prefix = Join-Path $root "build/$(Split-Path -Leaf $Config)"
+        if ($cget -and (Test-Path (Join-Path $prefix 'cget/pkg/open62541'))) {
+            & $cget -p $prefix remove -y open62541 | Out-Null
+            "open62541 is built again"
+        }
     }
     # See validate.ps1: native stderr must not abort Windows PowerShell 5.1.
     $ErrorActionPreference = 'Continue'
