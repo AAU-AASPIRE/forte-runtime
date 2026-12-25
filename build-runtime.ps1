@@ -62,14 +62,27 @@ try {
     if ((Test-Path $cache) -and (Get-Item $file).LastWriteTime -gt (Get-Item $cache).LastWriteTime) {
         Remove-Item $cache
         "Configuration $Config changed: CMake configures afresh"
-        # cget keeps a dependency it has installed, built with the old settings (UA_MULTITHREADING among
-        # them): open62541 is built again with the new ones.
-        $cget = @("$Fbe/toolchains/bin/cget.exe", "$Fbe/toolchains/bin/cget") | Where-Object { Test-Path $_ } | Select-Object -First 1
-        $prefix = Join-Path $root "build/$(Split-Path -Leaf $Config)"
-        if ($cget -and (Test-Path (Join-Path $prefix 'cget/pkg/open62541'))) {
-            & $cget -p $prefix remove -y open62541 | Out-Null
-            "open62541 is built again"
-        }
+    }
+    # cget keeps a dependency it has installed, built with the old settings. Without its async operations
+    # (UA_MULTITHREADING, forte-patches/0011) FORTE closes at its first method call, so what open62541 was
+    # built with is compared with the configuration at every build, and it is built again when they differ.
+    $prefix = Join-Path $root "build/$(Split-Path -Leaf $Config)"
+    $header = Join-Path $prefix 'include/open62541/config.h'
+    $wanted = if ((Get-Content -Raw $file) -match '(?m)^UA_MULTITHREADING:STRING=(\d+)') { $Matches[1] } else { '0' }
+    function Get-BuiltThreading {
+        if ((Test-Path $header) -and (Get-Content -Raw $header) -match '(?m)^#define UA_MULTITHREADING (\d+)') { $Matches[1] }
+    }
+    $before = Get-BuiltThreading
+    if ($before -and $before -ne $wanted) {
+        "open62541 has UA_MULTITHREADING $before, the configuration $($wanted): it is built again"
+        # cget is a shell script: Windows runs it with the toolchain's sh.
+        $sh = if ($IsLinux) { 'sh' } else { "$Fbe\toolchains\bin\sh.exe" }
+        $ErrorActionPreference = 'Continue'
+        & $sh "$Fbe/toolchains/bin/cget" -p $prefix remove -y open62541 | Out-Null
+        $removed = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($removed -ne 0 -or (Test-Path (Join-Path $prefix 'cget/pkg/open62541'))) { throw "cget could not remove open62541 from $prefix" }
+        if (Test-Path $cache) { Remove-Item $cache }
     }
     # See validate.ps1: native stderr must not abort Windows PowerShell 5.1.
     $ErrorActionPreference = 'Continue'
@@ -78,6 +91,8 @@ try {
     $built = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     if ($built -ne 0) { throw "FBE build failed; see $root/build/<config>/forte.log" }
+    $after = Get-BuiltThreading
+    if ($after -ne $wanted) { throw "open62541 was built with UA_MULTITHREADING '$after', the configuration has $wanted" }
 }
 finally { Pop-Location }
 Get-ChildItem -Path (Join-Path $root 'build') -Recurse -Include 'forte.exe', 'forte' -File |
