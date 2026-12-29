@@ -1,0 +1,20 @@
+Fix for FORTE 3.3.0's OPC UA client: a new client is marked as present before its connection thread is
+woken. The other way round the thread could look in between, find nothing new and sleep on: the action added
+last (a method call, a read) was then never set up, and failed with "It was not properly initialized" for as
+long as FORTE ran. Seen in a module that commands other modules (modgen's combined modules), about once in 50
+starts. Applied by build-runtime.ps1.
+
+diff --git a/com/opc_ua/src/opcua_remote_handler.cpp b/com/opc_ua/src/opcua_remote_handler.cpp
+index 09647ee..0e82fd2 100644
+--- a/com/opc_ua/src/opcua_remote_handler.cpp
++++ b/com/opc_ua/src/opcua_remote_handler.cpp
+@@ -42,8 +42,8 @@ namespace forte::com_infra::opc_ua {
+     if (paClientInformation.isClientValid()) {
+       util::CCriticalRegion iterationListRegion(getNewClientsMutex());
+       addClientToList(paClientInformation, getNewClients());
++      mNewClientsPresent = true; // before the wake-up: the thread looks at it as soon as it is woken
+       mNeedsIteration.inc();
+-      mNewClientsPresent = true;
+     }
+   }
+ 
