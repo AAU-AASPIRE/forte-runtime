@@ -1,0 +1,188 @@
+Fix for FORTE 3.3.0's OPC UA client: a server that is gone (a module unplugged) no longer holds up the program
+that calls it. A request that could not be sent connected again there and then, in the event chain, and until the
+server was reached or given up every further request waited for the client's mutex: seconds in which the whole
+resource stood still, all 8 s anew. Now such a request fails at once and the connection thread connects again
+beside the program. Also: the thread that waits for the answers goes on while any client has requests open, not
+only when the last one has. Seen in the line's program (modgen's line control), which commands nine servers.
+Applied by build-runtime.ps1.
+
+--- a/com/opc_ua/src/opcua_client_information.cpp
++++ b/com/opc_ua/src/opcua_client_information.cpp
+@@ -97,6 +97,7 @@
+ 
+   void CUA_ClientInformation::uninitializeClient() {
+     DEVLOG_INFO("[OPC UA CLIENT]: Uninitializing client %s\n", mEndpointUrl.c_str());
++    mConnected = false;
+     mActionsToBeInitialized.clear();
+     for (auto actionReferencingIt : mActionsReferencingIt) {
+       uninitializeAction(*actionReferencingIt);
+@@ -113,6 +114,7 @@
+     mLastReconnectionTry = 0;
+     mLastActionInitializationTry = 0;
+     mMissingAsyncCalls = 0;
++    mConnectionLost = false;
+   }
+ 
+   bool CUA_ClientInformation::handleClientState() {
+@@ -140,6 +142,7 @@
+       UA_SessionState sessionState;
+       UA_Client_getState(mClient, nullptr, &sessionState, nullptr);
+       if (sessionState == UA_SESSIONSTATE_ACTIVATED) {
++        mConnected = true;
+         if (initializeAllActions()) {
+           noMoreChangesNeeded = true;
+         } else {
+@@ -148,6 +151,7 @@
+         }
+         tryAnotherChangeImmediately = false;
+       } else {
++        mConnected = false;
+         if (!connectClient()) {
+           tryAnotherChangeImmediately = false;
+           DEVLOG_ERROR(
+@@ -197,8 +201,7 @@
+       DEVLOG_ERROR("[OPC UA CLIENT]: Couldn't dispatch read action for FB %s. Error: %s\n",
+                    paActionInfo.getLayer().getCommFB()->getInstanceName(), UA_StatusCode_name(retVal));
+       delete remoteCallHandle;
+-      mNeedsReconnection = false;
+-      retVal = handleClientState(); // force a reconnection
++      checkConnection();
+     } else {
+       addAsyncCall();
+     }
+@@ -241,8 +244,7 @@
+       DEVLOG_ERROR("[OPC UA CLIENT]: Couldn't dispatch write action for FB %s. Error: %s\n",
+                    paActionInfo.getLayer().getCommFB()->getInstanceName(), UA_StatusCode_name(retVal));
+       delete remoteCallHandle;
+-      mNeedsReconnection = false;
+-      retVal = handleClientState(); // force a reconnection
++      checkConnection();
+     } else {
+       addAsyncCall();
+     }
+@@ -288,6 +290,7 @@
+       DEVLOG_ERROR("[OPC UA CLIENT]: Couldn't dispatch call action for FB %s. Error %s\n",
+                    paActionInfo.getLayer().getCommFB()->getInstanceName(), UA_StatusCode_name(retVal));
+       delete remoteCallHandle;
++      checkConnection();
+     } else {
+       addAsyncCall();
+     }
+@@ -320,6 +323,15 @@
+     return retVal;
+   }
+ 
++  void CUA_ClientInformation::checkConnection() {
++    UA_SessionState sessionState;
++    UA_Client_getState(mClient, nullptr, &sessionState, nullptr);
++    if (sessionState != UA_SESSIONSTATE_ACTIVATED) {
++      mConnected = false;
++      mConnectionLost = true;
++    }
++  }
++
+   bool CUA_ClientInformation::connectClient() {
+     if (0 == mUsername.compare("")) {
+       return (UA_STATUSCODE_GOOD == UA_Client_connect(mClient, mEndpointUrl.c_str()));
+--- a/com/opc_ua/src/opcua_client_information.h
++++ b/com/opc_ua/src/opcua_client_information.h
+@@ -16,6 +16,7 @@
+ 
+ #include <open62541/client.h>
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -69,7 +70,24 @@
+        * @return True if a new async call is needed, false otherwise
+        */
+       inline bool isAsyncNeeded() const {
+-        return (0 != mMissingAsyncCalls);
++        return (0 != mMissingAsyncCalls) || mConnectionLost;
++      }
++
++      /**
++       * Check if the client is connected, without waiting for its mutex: the connection thread holds that for as long as
++       * a server that is gone takes to not answer, and the event chain that wants to call it must not wait there
++       * @return True if the client is connected, false otherwise
++       */
++      bool isConnected() const {
++        return mConnected;
++      }
++
++      /**
++       * Check if sending a request found the connection closed. The client is then set up anew by the connection thread
++       * @return True if the connection is lost, false otherwise
++       */
++      bool isConnectionLost() const {
++        return mConnectionLost;
+       }
+ 
+       /**
+@@ -289,6 +307,11 @@
+       bool connectClient();
+ 
+       /**
++       * A request could not be sent: when the session is gone, leave it to the threads of the handler to connect again
++       */
++      void checkConnection();
++
++      /**
+        * Initialize all actions in the client.
+        * @return True if all actions were initialized, false otherwise
+        */
+@@ -417,6 +440,16 @@
+       bool mNeedsReconnection{false};
+ 
+       /**
++       * The session is up. Read by the event chains without the mutex
++       */
++      std::atomic<bool> mConnected{false};
++
++      /**
++       * A request could not be sent because the session is gone
++       */
++      std::atomic<bool> mConnectionLost{false};
++
++      /**
+        * Indicates if the client should wait scmInitializeActionRetryNano before trying to initialize the actions. This
+        * is true when an action fails, so it doesn't fail too often. If an action is added after another fail, this
+        * becomes false, so the new action can be initialized and doesn't have to wait
+--- a/com/opc_ua/src/opcua_remote_handler.cpp
++++ b/com/opc_ua/src/opcua_remote_handler.cpp
+@@ -149,6 +149,11 @@
+     CUA_ClientInformation *clientInfo = getClient(paActionInfo.getEndpoint());
+     UA_StatusCode retVal = UA_STATUSCODE_BADINTERNALERROR;
+ 
++    if (clientInfo && !clientInfo->isConnected()) {
++      // At once, and not after the connection thread has given up trying to reach the server
++      return UA_STATUSCODE_BADNOTCONNECTED;
++    }
++
+     if (clientInfo && clientInfo->isActionInitialized(paActionInfo)) {
+       switch (paActionInfo.getAction()) {
+         case CActionInfo::eRead: retVal = clientInfo->executeRead(paActionInfo); break;
+@@ -164,7 +169,7 @@
+                    paActionInfo.getLayer().getCommFB()->getInstanceName());
+     }
+ 
+-    if (UA_STATUSCODE_GOOD == retVal) {
++    if (UA_STATUSCODE_GOOD == retVal || (clientInfo && clientInfo->isConnectionLost())) {
+       resumeIterationLoop();
+     }
+ 
+@@ -282,10 +287,10 @@
+     for (auto clientInformation : getIterationClients()) {
+       util::CCriticalRegion criticalRegionClienMutex(clientInformation->getMutex());
+       if (clientInformation->isAsyncNeeded()) {
+-        if (!clientInformation->executeAsyncCalls()) {
++        if (clientInformation->isConnectionLost() || !clientInformation->executeAsyncCalls()) {
+           failedClients.push_back(clientInformation);
+-        } else {
+-          asyncIsNeeded = clientInformation->isAsyncNeeded();
++        } else if (clientInformation->isAsyncNeeded()) { // of any client, not only of the last one
++          asyncIsNeeded = true;
+         }
+       }
+       if (!isAlive()) {
